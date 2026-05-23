@@ -57,6 +57,7 @@ Everything runs locally. No cloud storage, no subscription, no data leaves your 
 | **Unified search** | Text → Image, Image → Audio, Video → PDF, etc. |
 | **Drag & drop indexing** | Drop files directly into the browser UI |
 | **Folder scan** | Recursively scan an entire folder in one click |
+| **Folder management** | Browse for folders, track added folders, index newly discovered files, and optionally auto-index new files |
 | **Thumbnail strip** | Visual preview of everything in your index |
 | **Similarity threshold** | Slider to filter out low-confidence matches |
 | **Modality filter chips** | Search only images, only audio, only video, etc. |
@@ -67,10 +68,11 @@ Everything runs locally. No cloud storage, no subscription, no data leaves your 
 | **Stats panel** | Total count, breakdown by modality, DB size |
 | **Local SQLite DB** | Embeddings stored as binary blobs, zero bloat |
 | **Full PDF embedding** | Optional 3-page PDF chunking for higher recall across long documents |
+| **Fast vector search** | Optional HNSW search via `hnswlib`, with Exact search kept as the default |
 | **Auto image resize** | Images >8 MB are downscaled automatically before embedding |
 | **Video trimming** | Videos trimmed to first 90s via `ffmpeg` (if available) |
 | **Audio trimming** | Audio trimmed to first 80s before embedding |
-| **Dark UI** | Deep-space aesthetic, no eye strain |
+| **Dark UI** | Carbon-grey interface, no neon or gradient-heavy styling |
 
 ---
 
@@ -78,14 +80,21 @@ Everything runs locally. No cloud storage, no subscription, no data leaves your 
 
 ### 1. Clone
 ```bash
-git clone https://github.com/yourname/gemini-multimodal-search.git
-cd gemini-multimodal-search
+git clone https://github.com/Myster-Pmf/Gemini-Multimodal-Embedding.git
+cd Gemini-Multimodal-Embedding
 ```
 
 ### 2. Install dependencies
 ```bash
 pip install flask google-genai numpy pillow pypdf
 ```
+
+> **Optional:** Install `hnswlib` to enable the Fast HNSW search mode. Exact search works without it.
+> ```bash
+> pip install hnswlib
+> ```
+>
+> On Windows, especially with very new Python versions such as Python 3.14, `hnswlib` may try to compile from source and fail with a Microsoft Visual C++ Build Tools error. In that case either install [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) or run the app in a Python 3.10-3.12 virtual environment, where prebuilt wheels are more likely to be available.
 
 > **Optional:** Install `ffmpeg` for video trimming and thumbnail generation.  
 > On macOS: `brew install ffmpeg` · On Ubuntu: `sudo apt install ffmpeg`
