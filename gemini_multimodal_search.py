@@ -217,15 +217,18 @@ def delete_item(item_id):
             conn.execute("DELETE FROM items WHERE source_path=? AND path<>?", (row["path"], row["path"]))
         conn.execute("DELETE FROM items WHERE id=?", (item_id,))
 
-def add_folder_record(folder: str, auto_index=False):
+def add_folder_record(folder: str, auto_index=None):
     folder_path = str(Path(folder).resolve())
     with get_db() as conn:
         conn.execute("""INSERT OR IGNORE INTO folders(path,name,auto_index)
                         VALUES(?,?,?)""",
-                     (folder_path, Path(folder_path).name or folder_path, int(auto_index)))
-        conn.execute("""UPDATE folders SET name=COALESCE(name,?), auto_index=?
-                        WHERE path=?""",
-                     (Path(folder_path).name or folder_path, int(auto_index), folder_path))
+                     (folder_path, Path(folder_path).name or folder_path, int(bool(auto_index))))
+        if auto_index is None:
+            conn.execute("UPDATE folders SET name=? WHERE path=?",
+                         (Path(folder_path).name or folder_path, folder_path))
+        else:
+            conn.execute("UPDATE folders SET name=?, auto_index=? WHERE path=?",
+                         (Path(folder_path).name or folder_path, int(bool(auto_index)), folder_path))
         row = conn.execute("SELECT id FROM folders WHERE path=?", (folder_path,)).fetchone()
         return row["id"]
 
@@ -591,6 +594,24 @@ def start_embed_job(item_ids, full_pdf=False):
     t.start()
     return True
 
+def _auto_folder_worker():
+    while True:
+        time.sleep(AUTO_SCAN_INTERVAL_SEC)
+        try:
+            if _embed_status["running"]:
+                continue
+            if not (get_setting("api_key") or os.environ.get("GEMINI_API_KEY")):
+                continue
+            for folder in get_folders():
+                if not folder["auto_index"] or not Path(folder["path"]).is_dir():
+                    continue
+                result = scan_folder_for_new_files(folder["path"])
+                if result["ids"]:
+                    start_embed_job(result["ids"], full_pdf=True)
+                    break
+        except Exception:
+            pass
+
 # ─────────────────────────────────────────────────────────────────────────────
 # SEARCH
 # ─────────────────────────────────────────────────────────────────────────────
@@ -715,6 +736,7 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024  # 512 MB uploads
 
 init_db()
+threading.Thread(target=_auto_folder_worker, daemon=True).start()
 
 @app.route("/")
 def index():
@@ -770,22 +792,77 @@ def api_add_folder():
     folder = request.json.get("folder", "")
     if not folder or not Path(folder).is_dir():
         return jsonify({"error": "Invalid folder"}), 400
-    paths = []
-    for p in Path(folder).rglob("*"):
-        if p.suffix.lower() in ALL_SUPPORTED:
-            paths.append(str(p.resolve()))
-    added, skipped = [], []
-    for p in paths:
-        ext      = Path(p).suffix.lower()
-        modality = get_modality(ext)
-        mime     = MIME_MAP.get(ext, "application/octet-stream")
-        stat     = Path(p).stat()
-        fhash    = file_hash(p)
-        item_id  = upsert_item(p, Path(p).name, modality, mime,
-                               stat.st_size, stat.st_mtime, fhash)
-        added.append(item_id)
-    return jsonify({"added": len(added), "skipped": len(skipped),
-                    "total_found": len(paths)})
+    auto_index = bool(request.json.get("auto_index")) if "auto_index" in request.json else None
+    folder_id = add_folder_record(folder, auto_index=auto_index)
+    result = scan_folder_for_new_files(folder)
+    return jsonify({"folder_id": folder_id, **result})
+
+@app.route("/api/browse_folder", methods=["POST"])
+def api_browse_folder():
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        folder = filedialog.askdirectory(title="Choose a folder to index")
+        root.destroy()
+        return jsonify({"folder": folder})
+    except Exception as e:
+        return jsonify({"error": f"Folder picker failed: {e}"}), 500
+
+@app.route("/api/folders")
+def api_folders():
+    rows = get_folders()
+    with get_db() as conn:
+        items = conn.execute("SELECT path,source_path,status FROM items").fetchall()
+    result = []
+    for row in rows:
+        folder_items = [r for r in items if is_path_under(r["source_path"] or r["path"], row["path"])]
+        result.append({
+            "id": row["id"],
+            "path": row["path"],
+            "name": row["name"],
+            "auto_index": bool(row["auto_index"]),
+            "last_scan_at": row["last_scan_at"],
+            "created_at": row["created_at"],
+            "item_count": len(folder_items),
+            "indexed_count": sum(1 for r in folder_items if r["status"] == "indexed"),
+            "exists": Path(row["path"]).is_dir(),
+        })
+    return jsonify(result)
+
+@app.route("/api/folders/<int:folder_id>/scan_new", methods=["POST"])
+def api_folder_scan_new(folder_id):
+    with get_db() as conn:
+        row = conn.execute("SELECT path FROM folders WHERE id=?", (folder_id,)).fetchone()
+    if not row:
+        return jsonify({"error": "Folder not found"}), 404
+    result = scan_folder_for_new_files(row["path"])
+    full_pdf = bool((request.json or {}).get("full_pdf", True))
+    queued = False
+    if result["ids"]:
+        queued = start_embed_job(result["ids"], full_pdf=full_pdf)
+    return jsonify({**result, "queued": queued})
+
+@app.route("/api/folders/<int:folder_id>/auto_index", methods=["POST"])
+def api_folder_auto_index(folder_id):
+    enabled = bool((request.json or {}).get("enabled"))
+    with get_db() as conn:
+        conn.execute("UPDATE folders SET auto_index=? WHERE id=?", (int(enabled), folder_id))
+    return jsonify({"ok": True, "auto_index": enabled})
+
+@app.route("/api/folders/<int:folder_id>", methods=["DELETE"])
+def api_folder_delete(folder_id):
+    remove_indexed = request.args.get("remove_indexed") == "1"
+    with get_db() as conn:
+        row = conn.execute("SELECT path FROM folders WHERE id=?", (folder_id,)).fetchone()
+    if not row:
+        return jsonify({"error": "Folder not found"}), 404
+    removed_items = remove_indexed_files_under_folder(row["path"]) if remove_indexed else 0
+    with get_db() as conn:
+        conn.execute("DELETE FROM folders WHERE id=?", (folder_id,))
+    return jsonify({"ok": True, "removed_items": removed_items})
 
 @app.route("/api/upload_files", methods=["POST"])
 def api_upload_files():
@@ -1615,10 +1692,10 @@ a:hover { text-decoration: underline; }
 <header class="topbar">
   <div class="topbar-logo">
     <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-      <circle cx="12" cy="12" r="10" stroke="#00d4aa" stroke-width="1.5"/>
-      <circle cx="12" cy="12" r="4" fill="#00d4aa" opacity=".5"/>
-      <path d="M12 2 Q18 8 12 12 Q6 16 12 22" stroke="#00d4aa" stroke-width="1" fill="none"/>
-      <path d="M2 12 Q8 6 12 12 Q16 18 22 12" stroke="#00d4aa" stroke-width="1" fill="none" opacity=".5"/>
+      <circle cx="12" cy="12" r="10" stroke="#d7dde3" stroke-width="1.5"/>
+      <circle cx="12" cy="12" r="4" fill="#d7dde3" opacity=".45"/>
+      <path d="M12 2 Q18 8 12 12 Q6 16 12 22" stroke="#d7dde3" stroke-width="1" fill="none"/>
+      <path d="M2 12 Q8 6 12 12 Q16 18 22 12" stroke="#d7dde3" stroke-width="1" fill="none" opacity=".45"/>
     </svg>
     GEMINI SEARCH
   </div>
@@ -1631,6 +1708,7 @@ a:hover { text-decoration: underline; }
 <nav class="nav-tabs">
   <div class="nav-tab active" onclick="showTab('index')">⬡ Index</div>
   <div class="nav-tab" onclick="showTab('search')">◎ Search</div>
+  <div class="nav-tab" onclick="showTab('folders')">▦ Folders</div>
   <div class="nav-tab" onclick="showTab('library')">⊞ Library</div>
 </nav>
 
@@ -1699,6 +1777,7 @@ a:hover { text-decoration: underline; }
           <!-- Folder path input -->
           <div class="folder-row" style="margin-top:14px">
             <input type="text" class="folder-input" id="folder-path" placeholder="/path/to/your/folder — scan entire folder recursively">
+            <button class="btn btn-secondary" onclick="browseFolder()">Browse</button>
             <button class="btn btn-secondary" onclick="addFolder()">
               📂 Scan Folder
             </button>
@@ -1837,6 +1916,35 @@ a:hover { text-decoration: underline; }
       </div>
     </div>
 
+    <!-- ═══════════════ FOLDERS TAB ═══════════════ -->
+    <div id="tab-folders" style="display:none">
+      <div class="panel">
+        <div class="panel-header">
+          <div class="panel-title">▦ Watched Folders</div>
+          <div class="row gap-sm">
+            <button class="btn btn-secondary btn-sm" onclick="browseFolder(true)">Browse</button>
+            <button class="btn btn-secondary btn-sm" onclick="loadFolders()">↺ Refresh</button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="folder-row" style="margin-top:0">
+            <input type="text" class="folder-input" id="folder-path-manage" placeholder="/path/to/folder">
+            <label class="text-muted" style="display:flex;align-items:center;gap:6px;font-size:11px">
+              <input type="checkbox" id="folder-auto-index">
+              Auto-index new files
+            </label>
+            <button class="btn btn-primary" onclick="addManagedFolder()">Add Folder</button>
+          </div>
+          <div id="folders-wrap" style="margin-top:14px">
+            <div class="empty-state">
+              <div class="empty-state-icon">▦</div>
+              <div class="empty-state-title">No folders added yet</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- ═══════════════ LIBRARY TAB ═══════════════ -->
     <div id="tab-library" style="display:none">
       <div class="panel">
@@ -1892,19 +2000,21 @@ window.addEventListener('DOMContentLoaded', async () => {
   }
   loadStats();
   loadLibrary();
+  loadFolders();
 });
 
 /* ── TABS ── */
 function showTab(name) {
   document.querySelectorAll('.nav-tab').forEach((t,i)=>{
-    const tabs = ['index','search','library'];
+    const tabs = ['index','search','folders','library'];
     t.classList.toggle('active', tabs[i]===name);
   });
-  ['index','search','library'].forEach(t=>{
+  ['index','search','folders','library'].forEach(t=>{
     document.getElementById('tab-'+t).style.display = t===name ? '' : 'none';
   });
   activeTab = name;
   if (name === 'library') loadLibrary();
+  if (name === 'folders') loadFolders();
 }
 
 /* ── SETUP OVERLAY ── */
@@ -2035,6 +2145,13 @@ function removeQueued(i){ pendingFiles.splice(i,1); renderQueue(); }
 function clearQueue(){ pendingFiles=[]; renderQueue(); }
 
 /* ── ADD FOLDER ── */
+async function browseFolder(manage=false){
+  const res = await fetch('/api/browse_folder',{method:'POST'}).then(r=>r.json());
+  if(res.error){ toast(res.error,'error'); return; }
+  if(!res.folder) return;
+  document.getElementById(manage ? 'folder-path-manage' : 'folder-path').value = res.folder;
+}
+
 async function addFolder(){
   const folder = document.getElementById('folder-path').value.trim();
   if(!folder){toast('Enter a folder path first','warning');return;}
@@ -2044,7 +2161,78 @@ async function addFolder(){
   btn.disabled=false; btn.textContent='📂 Scan Folder';
   if(res.error){toast(res.error,'error');return;}
   toast(`Found ${res.total_found} files, added ${res.added} to index`,'success');
-  loadStats(); loadLibrary();
+  loadStats(); loadLibrary(); loadFolders();
+}
+
+async function addManagedFolder(){
+  const folder = document.getElementById('folder-path-manage').value.trim();
+  const auto_index = document.getElementById('folder-auto-index').checked;
+  if(!folder){toast('Enter a folder path first','warning');return;}
+  const res = await fetch('/api/add_folder',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folder,auto_index})}).then(r=>r.json());
+  if(res.error){toast(res.error,'error');return;}
+  toast(`Folder added. Found ${res.total_found}, added ${res.added} new file(s)`,'success');
+  document.getElementById('folder-path-manage').value='';
+  loadStats(); loadLibrary(); loadFolders();
+}
+
+async function loadFolders(){
+  const wrap = document.getElementById('folders-wrap');
+  if(!wrap) return;
+  const folders = await fetch('/api/folders').then(r=>r.json());
+  if(!folders || folders.length===0){
+    wrap.innerHTML=`<div class="empty-state">
+      <div class="empty-state-icon">▦</div>
+      <div class="empty-state-title">No folders added yet</div>
+    </div>`;
+    return;
+  }
+  wrap.innerHTML = `<div class="file-queue">${folders.map(f=>{
+    const last = f.last_scan_at ? new Date(f.last_scan_at*1000).toLocaleString() : 'Never';
+    const missing = f.exists ? '' : '<span class="badge-stale">missing</span>';
+    return `<div class="file-queue-item" style="align-items:flex-start">
+      <span class="fmod-badge mod-image">folder</span>
+      <div style="flex:1;min-width:0">
+        <div class="file-queue-name" title="${f.path}" style="color:var(--text0)">${f.name} ${missing}</div>
+        <div class="result-path" title="${f.path}">${f.path}</div>
+        <div style="font-family:var(--mono);font-size:9px;color:var(--text2);margin-top:4px">${f.item_count} item(s), ${f.indexed_count} indexed · last scan ${last}</div>
+      </div>
+      <label class="text-muted" style="display:flex;align-items:center;gap:5px;font-size:10px;margin-top:3px">
+        <input type="checkbox" ${f.auto_index?'checked':''} onchange="setFolderAutoIndex(${f.id}, this.checked)">
+        Auto
+      </label>
+      <button class="btn btn-secondary btn-sm" onclick="scanFolderNew(${f.id})">Index New</button>
+      <button class="btn btn-secondary btn-sm" onclick="removeFolder(${f.id}, false)">Remove Folder</button>
+      <button class="btn btn-danger btn-sm" onclick="removeFolder(${f.id}, true)">Remove Indexed</button>
+    </div>`;
+  }).join('')}</div>`;
+}
+
+async function scanFolderNew(id){
+  const fullPdfEl = document.getElementById('full-pdf-toggle');
+  const res = await fetch(`/api/folders/${id}/scan_new`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({full_pdf: fullPdfEl ? fullPdfEl.checked : true})}).then(r=>r.json());
+  if(res.error){toast(res.error,'error');return;}
+  const msg = res.added
+    ? (res.queued ? `Added and queued ${res.added} new file(s)` : `Added ${res.added} new file(s); embed job is already running`)
+    : 'No new files found';
+  toast(msg, res.added?'success':'warning');
+  loadStats(); loadLibrary(); loadFolders();
+}
+
+async function setFolderAutoIndex(id, enabled){
+  await fetch(`/api/folders/${id}/auto_index`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})});
+  toast(enabled ? 'Auto-index enabled' : 'Auto-index disabled','success');
+  loadFolders();
+}
+
+async function removeFolder(id, removeIndexed){
+  const msg = removeIndexed
+    ? 'Remove this folder and delete all indexed vectors/files under it from the database?'
+    : 'Remove this folder from the folder list? Indexed items will stay.';
+  if(!confirm(msg)) return;
+  const res = await fetch(`/api/folders/${id}?remove_indexed=${removeIndexed?'1':'0'}`,{method:'DELETE'}).then(r=>r.json());
+  if(res.error){toast(res.error,'error');return;}
+  toast(removeIndexed ? `Removed folder and ${res.removed_items} indexed item(s)` : 'Folder removed','success');
+  loadStats(); loadLibrary(); loadFolders();
 }
 
 /* ── EMBED ── */
