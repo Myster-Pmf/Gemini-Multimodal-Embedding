@@ -27,14 +27,23 @@ APP_DIR   = SCRIPT_DIR / ".gemini_search"
 DB_PATH   = APP_DIR / "index.db"
 THUMB_DIR = APP_DIR / "thumbs"
 ENV_FILE  = APP_DIR / ".env"
+HNSW_INDEX_PATH = APP_DIR / "hnsw_index.bin"
+HNSW_META_PATH  = APP_DIR / "hnsw_index.json"
 APP_DIR.mkdir(exist_ok=True)
 THUMB_DIR.mkdir(exist_ok=True)
+
+HNSW_INSTALL_HELP = (
+    "Fast HNSW search requires hnswlib. Try: pip install hnswlib. "
+    "On Windows with newer Python versions, pip may need Microsoft C++ Build Tools, "
+    "or use a Python 3.10-3.12 virtual environment where prebuilt wheels are more likely."
+)
 
 MODEL_ID         = "gemini-embedding-2-preview"
 EMBED_DIM        = 3072
 VIDEO_MAX_SEC    = 90
 AUDIO_MAX_SEC    = 80
 PDF_CHUNK_PAGES  = 3
+AUTO_SCAN_INTERVAL_SEC = 60
 THUMB_SIZE       = (320, 240)
 
 SUPPORTED_IMAGE  = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
@@ -89,6 +98,14 @@ def init_db():
             CREATE TABLE IF NOT EXISTS settings (
                 key   TEXT PRIMARY KEY,
                 value TEXT
+            );
+            CREATE TABLE IF NOT EXISTS folders (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                path          TEXT NOT NULL UNIQUE,
+                name          TEXT NOT NULL,
+                auto_index    INTEGER DEFAULT 0,
+                last_scan_at  REAL,
+                created_at    REAL DEFAULT (unixepoch('now'))
             );
         """)
         existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()}
@@ -167,6 +184,13 @@ def get_indexed_embeddings():
                                FROM items WHERE status='indexed' AND embedding IS NOT NULL""").fetchall()
     return rows
 
+def get_index_signature(rows=None):
+    rows = rows if rows is not None else get_indexed_embeddings()
+    ids = sorted(int(r["id"]) for r in rows)
+    latest = max((float(r["indexed_at"] or 0) for r in rows), default=0)
+    dim = len(blob_to_embedding(rows[0]["embedding"])) if rows else EMBED_DIM
+    return {"dim": dim, "count": len(ids), "ids": ids, "latest_indexed_at": latest}
+
 def get_stats():
     with get_db() as conn:
         total   = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
@@ -192,6 +216,69 @@ def delete_item(item_id):
         if row:
             conn.execute("DELETE FROM items WHERE source_path=? AND path<>?", (row["path"], row["path"]))
         conn.execute("DELETE FROM items WHERE id=?", (item_id,))
+
+def add_folder_record(folder: str, auto_index=False):
+    folder_path = str(Path(folder).resolve())
+    with get_db() as conn:
+        conn.execute("""INSERT OR IGNORE INTO folders(path,name,auto_index)
+                        VALUES(?,?,?)""",
+                     (folder_path, Path(folder_path).name or folder_path, int(auto_index)))
+        conn.execute("""UPDATE folders SET name=COALESCE(name,?), auto_index=?
+                        WHERE path=?""",
+                     (Path(folder_path).name or folder_path, int(auto_index), folder_path))
+        row = conn.execute("SELECT id FROM folders WHERE path=?", (folder_path,)).fetchone()
+        return row["id"]
+
+def get_folders():
+    with get_db() as conn:
+        return conn.execute("""SELECT id,path,name,auto_index,last_scan_at,created_at
+                               FROM folders ORDER BY created_at DESC""").fetchall()
+
+def is_path_under(path: str, folder: str) -> bool:
+    try:
+        Path(path).resolve().relative_to(Path(folder).resolve())
+        return True
+    except Exception:
+        return False
+
+def scan_folder_for_new_files(folder: str):
+    folder_path = Path(folder).resolve()
+    if not folder_path.is_dir():
+        raise ValueError("Invalid folder")
+    with get_db() as conn:
+        existing_paths = {r["path"] for r in conn.execute("SELECT path FROM items").fetchall()}
+
+    added, skipped = [], []
+    total_found = 0
+    for p in folder_path.rglob("*"):
+        if not p.is_file() or p.suffix.lower() not in ALL_SUPPORTED:
+            continue
+        total_found += 1
+        resolved = str(p.resolve())
+        if resolved in existing_paths:
+            skipped.append(resolved)
+            continue
+        ext      = p.suffix.lower()
+        modality = get_modality(ext)
+        mime     = MIME_MAP.get(ext, "application/octet-stream")
+        stat     = p.stat()
+        fhash    = file_hash(resolved)
+        item_id  = upsert_item(resolved, p.name, modality, mime,
+                               stat.st_size, stat.st_mtime, fhash)
+        added.append(item_id)
+        existing_paths.add(resolved)
+
+    with get_db() as conn:
+        conn.execute("UPDATE folders SET last_scan_at=? WHERE path=?", (time.time(), str(folder_path)))
+    return {"added": len(added), "skipped": len(skipped), "total_found": total_found, "ids": added}
+
+def remove_indexed_files_under_folder(folder: str):
+    with get_db() as conn:
+        rows = conn.execute("SELECT id,path,source_path,thumb_path FROM items").fetchall()
+        ids = [r["id"] for r in rows if is_path_under(r["source_path"] or r["path"], folder)]
+    for item_id in ids:
+        delete_item(item_id)
+    return len(ids)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # GEMINI CLIENT
@@ -507,12 +594,69 @@ def start_embed_job(item_ids, full_pdf=False):
 # ─────────────────────────────────────────────────────────────────────────────
 # SEARCH
 # ─────────────────────────────────────────────────────────────────────────────
-def search_similar(query_vec: np.ndarray, top_k=12, threshold=0.0,
-                   modality_filter=None) -> list[dict]:
-    rows = get_indexed_embeddings()
-    if not rows:
-        return []
+def _row_to_search_result(row, score: float) -> dict:
+    return {
+        "id":         row["id"],
+        "path":       row["path"],
+        "source_path": row["source_path"] or row["path"],
+        "filename":   row["filename"],
+        "modality":   row["modality"],
+        "mime_type":  row["mime_type"],
+        "thumb_path": row["thumb_path"],
+        "file_size":  row["file_size"],
+        "embedding_size": row["embedding_size"],
+        "indexed_at": row["indexed_at"],
+        "page_start": row["page_start"],
+        "page_end":   row["page_end"],
+        "score":      round(float(score), 4),
+    }
 
+def _compatible_embedding_rows(rows, dim: int):
+    return [r for r in rows if len(blob_to_embedding(r["embedding"])) == dim]
+
+def _hnsw_meta_matches(rows) -> bool:
+    if not HNSW_INDEX_PATH.exists() or not HNSW_META_PATH.exists():
+        return False
+    try:
+        with open(HNSW_META_PATH, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        return meta.get("signature") == get_index_signature(rows)
+    except Exception:
+        return False
+
+def _build_hnsw_index(rows):
+    try:
+        import hnswlib
+    except ImportError as exc:
+        raise ValueError(HNSW_INSTALL_HELP) from exc
+
+    vectors = np.stack([blob_to_embedding(r["embedding"]) for r in rows]).astype(np.float32)
+    labels = np.array([int(r["id"]) for r in rows], dtype=np.int64)
+    index = hnswlib.Index(space="cosine", dim=vectors.shape[1])
+    index.init_index(max_elements=len(rows), ef_construction=120, M=16)
+    index.add_items(vectors, labels)
+    index.set_ef(80)
+    index.save_index(str(HNSW_INDEX_PATH))
+    with open(HNSW_META_PATH, "w", encoding="utf-8") as f:
+        json.dump({"signature": get_index_signature(rows), "space": "cosine"}, f)
+    return index
+
+def _load_or_build_hnsw_index(rows):
+    try:
+        import hnswlib
+    except ImportError as exc:
+        raise ValueError(HNSW_INSTALL_HELP) from exc
+
+    if not _hnsw_meta_matches(rows):
+        return _build_hnsw_index(rows)
+    dim = len(blob_to_embedding(rows[0]["embedding"]))
+    index = hnswlib.Index(space="cosine", dim=dim)
+    index.load_index(str(HNSW_INDEX_PATH), max_elements=len(rows))
+    index.set_ef(80)
+    return index
+
+def search_similar_exact(query_vec: np.ndarray, rows, top_k=12, threshold=0.0,
+                         modality_filter=None) -> list[dict]:
     filtered = [r for r in rows if (not modality_filter or r["modality"] in modality_filter)]
     if not filtered:
         return []
@@ -526,23 +670,43 @@ def search_similar(query_vec: np.ndarray, top_k=12, threshold=0.0,
         score = float(scores[idx])
         if score < threshold:
             break
-        r = filtered[idx]
-        results.append({
-            "id":         r["id"],
-            "path":       r["path"],
-            "source_path": r["source_path"] or r["path"],
-            "filename":   r["filename"],
-            "modality":   r["modality"],
-            "mime_type":  r["mime_type"],
-            "thumb_path": r["thumb_path"],
-            "file_size":  r["file_size"],
-            "embedding_size": r["embedding_size"],
-            "indexed_at": r["indexed_at"],
-            "page_start": r["page_start"],
-            "page_end":   r["page_end"],
-            "score":      round(score, 4),
-        })
+        results.append(_row_to_search_result(filtered[idx], score))
     return results
+
+def search_similar_hnsw(query_vec: np.ndarray, rows, top_k=12, threshold=0.0,
+                        modality_filter=None) -> list[dict]:
+    if not rows:
+        return []
+    index = _load_or_build_hnsw_index(rows)
+    rows_by_id = {int(r["id"]): r for r in rows}
+    candidate_k = min(len(rows), max(top_k * 10, 50))
+    labels, distances = index.knn_query(query_vec.astype(np.float32).reshape(1, -1), k=candidate_k)
+
+    results = []
+    for label, distance in zip(labels[0], distances[0]):
+        row = rows_by_id.get(int(label))
+        if not row or (modality_filter and row["modality"] not in modality_filter):
+            continue
+        score = 1.0 - float(distance)
+        if score < threshold:
+            continue
+        results.append(_row_to_search_result(row, score))
+        if len(results) >= top_k:
+            break
+    return results
+
+def search_similar(query_vec: np.ndarray, top_k=12, threshold=0.0,
+                   modality_filter=None, mode="exact") -> list[dict]:
+    rows = get_indexed_embeddings()
+    if not rows:
+        return []
+
+    rows = _compatible_embedding_rows(rows, len(query_vec))
+    if not rows:
+        return []
+    if mode == "hnsw":
+        return search_similar_hnsw(query_vec, rows, top_k, threshold, modality_filter)
+    return search_similar_exact(query_vec, rows, top_k, threshold, modality_filter)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # FLASK APP
@@ -746,6 +910,9 @@ def api_search():
     data      = request.form if request.form else request.json or {}
     top_k     = int((data.get("top_k") or 12))
     threshold = float((data.get("threshold") or 0.0))
+    search_mode = (data.get("search_mode") or "exact").lower()
+    if search_mode not in {"exact", "hnsw"}:
+        search_mode = "exact"
     modalities = data.get("modalities") or None
     if isinstance(modalities, str):
         modalities = [m.strip() for m in modalities.split(",") if m.strip()] or None
@@ -783,11 +950,12 @@ def api_search():
             return jsonify({"error": "Unknown query_type"}), 400
 
         results = search_similar(query_vec, top_k=top_k,
-                                 threshold=threshold, modality_filter=modalities)
+                                 threshold=threshold, modality_filter=modalities,
+                                 mode=search_mode)
         # Add stale flag
         for r in results:
             r["stale"] = not Path(r["source_path"] or r["path"]).exists()
-        return jsonify({"results": results, "count": len(results)})
+        return jsonify({"results": results, "count": len(results), "mode": search_mode})
 
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -806,32 +974,32 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=DM+Sans:ital,wght@0,300;0,400;0,500;0,700;1,300&display=swap" rel="stylesheet">
 <style>
 /* ══════════════════════════════════════════════════════════
-   DESIGN SYSTEM  —  deep‑space / lab aesthetic
-   Palette: near‑black bg, cool‑teal accent, amber warning
+   DESIGN SYSTEM  —  carbon grey / professional tool aesthetic
+   Palette: neutral graphite surfaces, slate accents, amber warning
    ══════════════════════════════════════════════════════════ */
 :root {
-  --bg0:    #0b0d12;
-  --bg1:    #111620;
-  --bg2:    #181e2e;
-  --bg3:    #1f2840;
-  --border: #2a3352;
-  --border2:#364265;
-  --text0:  #e8eaf2;
-  --text1:  #9ba5c0;
-  --text2:  #5c688a;
-  --accent: #00d4aa;
-  --accent2:#00a882;
-  --accent-glow: rgba(0,212,170,.18);
-  --amber:  #f5a623;
-  --red:    #ff5a5a;
-  --blue:   #4d9fff;
-  --purple: #a78bfa;
+  --bg0:    #101214;
+  --bg1:    #171a1d;
+  --bg2:    #202428;
+  --bg3:    #2a2f34;
+  --border: #343a40;
+  --border2:#4b535b;
+  --text0:  #f0f2f4;
+  --text1:  #b8bec5;
+  --text2:  #7f8790;
+  --accent: #d7dde3;
+  --accent2:#aeb6bf;
+  --focus-ring: rgba(215,221,227,.14);
+  --amber:  #d8a24a;
+  --red:    #dc6b6b;
+  --blue:   #8fa3b8;
+  --purple: #a79ab8;
   --mono:   'Space Mono', monospace;
   --body:   'DM Sans', sans-serif;
   --radius: 10px;
   --radius2: 6px;
-  --shadow: 0 4px 24px rgba(0,0,0,.55);
-  --shadow-sm: 0 2px 8px rgba(0,0,0,.4);
+  --shadow: 0 10px 28px rgba(0,0,0,.34);
+  --shadow-sm: 0 3px 10px rgba(0,0,0,.28);
   --transition: .18s cubic-bezier(.4,0,.2,1);
 }
 
@@ -879,7 +1047,7 @@ body {
   padding: 3px 10px; border-radius: 20px;
   border: 1px solid;
 }
-.pill-badge.green { color: var(--accent); border-color: var(--accent2); background: rgba(0,212,170,.08); }
+.pill-badge.green { color: var(--accent); border-color: var(--accent2); background: rgba(215,221,227,.08); }
 .pill-badge.red   { color: var(--red);    border-color: #7f2a2a;        background: rgba(255,90,90,.08); }
 .pill-badge.amber { color: var(--amber);  border-color: #7a5010;        background: rgba(245,166,35,.08); }
 
@@ -954,7 +1122,7 @@ body {
   padding: 7px 10px; outline: none;
   transition: var(--transition);
 }
-.sidebar-key-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-glow); }
+.sidebar-key-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--focus-ring); }
 
 /* ── PANELS ── */
 .panel {
@@ -991,12 +1159,9 @@ body {
 }
 .drop-zone:hover, .drop-zone.dragover {
   border-color: var(--accent);
-  background: var(--accent-glow);
+  background: var(--focus-ring);
 }
-.drop-zone-icon {
-  font-size: 36px; margin-bottom: 12px;
-  filter: drop-shadow(0 0 12px var(--accent));
-}
+.drop-zone-icon { font-size: 36px; margin-bottom: 12px; color: var(--text1); }
 .drop-zone-title {
   font-size: 14px; font-weight: 500; color: var(--text0);
   margin-bottom: 6px;
@@ -1019,7 +1184,7 @@ body {
   padding: 9px 12px; outline: none;
   transition: var(--transition);
 }
-.folder-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-glow); }
+.folder-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--focus-ring); }
 .folder-input::placeholder { color: var(--text2); }
 
 /* ── BUTTONS ── */
@@ -1035,13 +1200,13 @@ body {
   user-select: none;
 }
 .btn-primary {
-  background: var(--accent); color: #000;
+  background: var(--accent); color: #14171a;
   border-color: var(--accent);
-  box-shadow: 0 0 20px rgba(0,212,170,.25);
+  box-shadow: var(--shadow-sm);
 }
 .btn-primary:hover:not(:disabled) {
-  background: #00f0c3;
-  box-shadow: 0 0 30px rgba(0,212,170,.4);
+  background: #f3f5f7;
+  border-color: #f3f5f7;
 }
 .btn-secondary {
   background: transparent; color: var(--text1);
@@ -1069,16 +1234,11 @@ body {
 }
 .progress-bar {
   height: 100%; border-radius: 20px;
-  background: linear-gradient(90deg, var(--accent), var(--blue));
+  background: var(--accent2);
   transition: width .3s ease;
   position: relative;
 }
-.progress-bar::after {
-  content: ''; position: absolute; inset: 0;
-  background: linear-gradient(90deg,transparent 0%,rgba(255,255,255,.25) 50%,transparent 100%);
-  animation: shimmer 1.5s infinite;
-}
-@keyframes shimmer { from{transform:translateX(-100%)} to{transform:translateX(100%)} }
+.progress-bar::after { content: none; }
 .progress-label {
   font-family: var(--mono); font-size: 11px; color: var(--text1);
   margin-top: 6px; display: flex; justify-content: space-between;
@@ -1103,10 +1263,10 @@ body {
   padding: 2px 7px; border-radius: 10px;
   flex-shrink: 0;
 }
-.mod-image { background: rgba(77,159,255,.12); color: var(--blue); border: 1px solid rgba(77,159,255,.25); }
-.mod-audio { background: rgba(167,139,250,.12); color: var(--purple); border: 1px solid rgba(167,139,250,.25); }
-.mod-video { background: rgba(245,166,35,.12); color: var(--amber); border: 1px solid rgba(245,166,35,.25); }
-.mod-pdf   { background: rgba(255,90,90,.12); color: var(--red); border: 1px solid rgba(255,90,90,.25); }
+.mod-image { background: rgba(143,163,184,.12); color: var(--blue); border: 1px solid rgba(143,163,184,.28); }
+.mod-audio { background: rgba(167,154,184,.12); color: var(--purple); border: 1px solid rgba(167,154,184,.28); }
+.mod-video { background: rgba(216,162,74,.12); color: var(--amber); border: 1px solid rgba(216,162,74,.28); }
+.mod-pdf   { background: rgba(220,107,107,.12); color: var(--red); border: 1px solid rgba(220,107,107,.28); }
 
 .file-queue-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text1); }
 .file-queue-size { font-family: var(--mono); font-size: 10px; color: var(--text2); flex-shrink: 0; }
@@ -1191,7 +1351,7 @@ body {
 }
 .query-tab:hover { color: var(--text1); }
 .query-tab.active {
-  background: var(--accent); color: #000;
+  background: var(--accent); color: #14171a;
   border-color: var(--accent);
 }
 .query-text-input {
@@ -1203,7 +1363,7 @@ body {
   transition: var(--transition);
   resize: none;
 }
-.query-text-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-glow); }
+.query-text-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--focus-ring); }
 .query-text-input::placeholder { color: var(--text2); }
 
 .search-controls {
@@ -1235,7 +1395,7 @@ body {
   width: 14px; height: 14px; border-radius: 50%;
   background: var(--accent);
   cursor: pointer;
-  box-shadow: 0 0 6px var(--accent-glow);
+  border: 1px solid var(--bg0);
 }
 .range-val {
   font-family: var(--mono); font-size: 11px; color: var(--accent);
@@ -1252,10 +1412,10 @@ body {
   user-select: none;
 }
 .modal-chip:hover { border-color: var(--border2); color: var(--text1); }
-.modal-chip.active-image { background: rgba(77,159,255,.12); color: var(--blue); border-color: rgba(77,159,255,.4); }
-.modal-chip.active-audio { background: rgba(167,139,250,.12); color: var(--purple); border-color: rgba(167,139,250,.4); }
-.modal-chip.active-video { background: rgba(245,166,35,.12); color: var(--amber); border-color: rgba(245,166,35,.4); }
-.modal-chip.active-pdf   { background: rgba(255,90,90,.12); color: var(--red); border-color: rgba(255,90,90,.4); }
+.modal-chip.active-image { background: rgba(143,163,184,.12); color: var(--blue); border-color: rgba(143,163,184,.42); }
+.modal-chip.active-audio { background: rgba(167,154,184,.12); color: var(--purple); border-color: rgba(167,154,184,.42); }
+.modal-chip.active-video { background: rgba(216,162,74,.12); color: var(--amber); border-color: rgba(216,162,74,.42); }
+.modal-chip.active-pdf   { background: rgba(220,107,107,.12); color: var(--red); border-color: rgba(220,107,107,.42); }
 
 /* ── RESULTS ── */
 .results-header {
@@ -1281,9 +1441,9 @@ body {
   position: relative;
 }
 .result-card:hover {
-  border-color: var(--accent);
+  border-color: var(--border2);
   transform: translateY(-3px);
-  box-shadow: 0 8px 32px rgba(0,212,170,.12), var(--shadow);
+  box-shadow: var(--shadow);
 }
 @keyframes fadeInUp {
   from { opacity: 0; transform: translateY(16px); }
@@ -1336,7 +1496,7 @@ body {
   position: relative;
 }
 .query-file-drop:hover, .query-file-drop.dragover {
-  border-color: var(--accent); background: var(--accent-glow);
+  border-color: var(--accent); background: var(--focus-ring);
 }
 .query-file-drop input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 .query-file-drop .chosen-file {
@@ -1427,7 +1587,7 @@ a:hover { text-decoration: underline; }
   padding: 12px 14px; outline: none;
   transition: var(--transition); margin-bottom: 16px;
 }
-.setup-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-glow); }
+.setup-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--focus-ring); }
 </style>
 </head>
 <body>
@@ -1581,8 +1741,8 @@ a:hover { text-decoration: underline; }
       <!-- Recent indexed items -->
       <div class="panel">
         <div class="panel-header">
-          <div class="panel-title">⊞ Indexed Content</div>
-          <button class="btn btn-secondary btn-sm" onclick="loadLibrary(); loadStats()">↺ Refresh</button>
+          <div class="panel-title">⊞ Recent Indexed Content</div>
+          <button class="btn btn-secondary btn-sm" onclick="showTab('library')">View All</button>
         </div>
         <div class="panel-body" style="padding:12px">
           <div id="index-grid-wrap">
@@ -1632,6 +1792,13 @@ a:hover { text-decoration: underline; }
               <option value="12" selected>12</option>
               <option value="24">24</option>
               <option value="48">48</option>
+            </select>
+          </div>
+          <div class="ctrl-group">
+            <div class="ctrl-label">Search Mode</div>
+            <select class="ctrl-select" id="search-mode-select">
+              <option value="exact" selected>Exact</option>
+              <option value="hnsw">Fast HNSW</option>
             </select>
           </div>
           <div class="ctrl-group">
@@ -1931,7 +2098,8 @@ function startPollEmbed(){
 /* ── LIBRARY ── */
 async function loadLibrary(){
   const items = await fetch('/api/items').then(r=>r.json());
-  renderIndexGrid(items, 'index-grid-wrap');
+  const recentItems = [...items].sort((a,b)=>(b.indexed_at||0)-(a.indexed_at||0)).slice(0,8);
+  renderIndexGrid(recentItems, 'index-grid-wrap', true);
   renderIndexGrid(sortLibraryItems([...items]), 'library-wrap');
 }
 
@@ -1946,13 +2114,13 @@ function sortLibraryItems(items){
   return items.sort((a,b)=>(b.indexed_at||0)-(a.indexed_at||0) || byName(a,b));
 }
 
-function renderIndexGrid(items, targetId){
+function renderIndexGrid(items, targetId, recentOnly=false){
   const wrap = document.getElementById(targetId);
   if(!wrap) return;
   if(!items || items.length===0){
     wrap.innerHTML=`<div class="empty-state">
       <div class="empty-state-icon">🔮</div>
-      <div class="empty-state-title">Nothing indexed yet</div>
+      <div class="empty-state-title">${recentOnly ? 'No recent indexed items' : 'Nothing indexed yet'}</div>
       <div class="empty-state-sub">Add files and click Embed All.</div>
     </div>`;
     return;
@@ -2056,6 +2224,7 @@ async function doSearch(){
   const topK      = parseInt(document.getElementById('topk-select').value);
   const threshold = parseFloat(document.getElementById('threshold-range').value);
   const modals    = activeChips.has('all') ? '' : [...activeChips].join(',');
+  const searchMode = document.getElementById('search-mode-select').value;
 
   try{
     let res;
@@ -2065,6 +2234,7 @@ async function doSearch(){
       const fd = new FormData();
       fd.append('query_type','text'); fd.append('text',text);
       fd.append('top_k',topK); fd.append('threshold',threshold);
+      fd.append('search_mode',searchMode);
       if(modals) fd.append('modalities',modals);
       res = await fetch('/api/search',{method:'POST',body:fd}).then(r=>r.json());
     } else {
@@ -2073,15 +2243,35 @@ async function doSearch(){
       fd.append('query_type','file');
       fd.append('query_file', queryFileObj, queryFileObj.name);
       fd.append('top_k',topK); fd.append('threshold',threshold);
+      fd.append('search_mode',searchMode);
       if(modals) fd.append('modalities',modals);
       res = await fetch('/api/search',{method:'POST',body:fd}).then(r=>r.json());
     }
 
-    if(res.error){ toast(res.error,'error'); return; }
+    if(res.error){
+      if(res.error.includes('hnswlib')) renderInstallHnswPrompt(res.error);
+      toast(res.error,'error');
+      return;
+    }
     renderResults(res.results);
   } finally {
     btn.disabled=false; sp.style.display='none';
   }
+}
+
+function renderInstallHnswPrompt(errorMsg){
+  const wrap = document.getElementById('search-results-wrap');
+  wrap.innerHTML = `<div class="empty-state">
+    <div class="empty-state-icon">⚙</div>
+    <div class="empty-state-title">Fast HNSW needs one optional package</div>
+    <div class="empty-state-sub">Install it, restart the app, then choose Fast HNSW again. On Windows/Python 3.14, hnswlib may require Microsoft C++ Build Tools; Python 3.10-3.12 is usually easier.</div>
+    <pre style="margin:14px auto 0;max-width:480px;text-align:left;background:var(--bg1);border:1px solid var(--border);border-radius:var(--radius2);padding:12px;color:var(--text0);font-family:var(--mono);font-size:11px;white-space:pre-wrap">pip install hnswlib
+
+# If that tries to compile and fails on Windows:
+# 1. Install Microsoft C++ Build Tools, or
+# 2. Create a Python 3.10-3.12 venv and install there</pre>
+    <button class="btn btn-secondary btn-sm" style="margin-top:12px" onclick="document.getElementById('search-mode-select').value='exact';doSearch()">Use Exact Search</button>
+  </div>`;
 }
 
 function renderResults(results){
